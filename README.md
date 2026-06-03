@@ -30,7 +30,7 @@
 
 **ZenithDB** is an open source, columnar database engine purpose-built for the AI agent observability workload — long, sparse, high-cardinality JSON traces with rich text fields, late-arriving annotations, and bursty ingest. It is written in Rust, exposes HTTP / gRPC / OTLP endpoints, and speaks both SQL and ZenithQL.
 
-Existing observability backends are built for short, structured spans and pay a 10–100× cost on this workload. ZenithDB's storage engine is built around five non-negotiable design choices that make AI traces cheap to store and fast to query:
+Observability backends are built for short, structured spans and pay a 10–100× cost on this workload. ZenithDB's storage engine is built around five non-negotiable design choices that make AI traces cheap to store and fast to query:
 
 1. **PAX segment format** sorted by `(trace_id, start_time, span_id)`, with per-row offset directories on wide string columns.
 2. **Trace-locality at compaction time** — every span of a trace lands in one row group.
