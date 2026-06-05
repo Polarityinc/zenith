@@ -379,6 +379,40 @@ fn parse_expr_rec(e: &SqlExpr, depth: u32) -> Result<Expr, ZenError> {
             op: sqlparser::ast::UnaryOperator::Not,
             expr,
         } => Ok(Expr::Not(Box::new(parse_expr_rec(expr, depth + 1)?))),
+        SqlExpr::InList {
+            expr,
+            list,
+            negated,
+        } => {
+            // Desugar `x IN (a, b, c)` to `(x = a) OR (x = b) OR (x = c)` and
+            // `x NOT IN (a, b, c)` to `(x <> a) AND (x <> b) AND (x <> c)`.
+            // This avoids adding a new AST node and a new executor path.
+            if list.is_empty() {
+                // `x IN ()` is conventionally false; `x NOT IN ()` is true.
+                return Ok(Expr::Literal(Literal::Bool(!*negated)));
+            }
+            let lhs = parse_expr_rec(expr, depth + 1)?;
+            let mut items = Vec::with_capacity(list.len());
+            for item in list {
+                let rhs = parse_expr_rec(item, depth + 1)?;
+                let cmp = if *negated {
+                    Expr::Ne(Box::new(lhs.clone()), Box::new(rhs))
+                } else {
+                    Expr::eq(lhs.clone(), rhs)
+                };
+                items.push(cmp);
+            }
+            // Combine the per-item comparisons with OR (positive) or AND (negated).
+            let (None, mut acc) = (None::<Expr>, items.remove(0));
+            for next in items {
+                acc = if *negated {
+                    Expr::and(acc, next)
+                } else {
+                    Expr::Or(Box::new(acc), Box::new(next))
+                };
+            }
+            return Ok(acc);
+        }
         SqlExpr::Function(f) => {
             let name = f.name.to_string();
             let name_lower = name.to_lowercase();
@@ -507,5 +541,99 @@ mod tests {
         assert_eq!(p.time_min_ms, 1700);
         assert_eq!(p.time_max_ms, 1799);
         assert!(p.predicate.is_none());
+    }
+
+    #[test]
+    fn parse_in_list_desugars_to_or_of_eqs() {
+        // `status IN ('ok', 'pending')` should desugar to
+        // `status = 'ok' OR status = 'pending'`.
+        let p = parse_sql(
+            "SELECT span_id FROM spans WHERE status IN ('ok', 'pending')",
+            1,
+        )
+        .unwrap();
+        let pred = p.predicate.expect("WHERE IN should keep a predicate");
+        // Top-level shape: Or(Or(Eq, Eq), Eq) is fine; we assert via flatten.
+        // Helper: collect all `Eq(_, Literal::String(_))` operands.
+        fn collect_eqs(e: &Expr, out: &mut Vec<(String, String)>) {
+            match e {
+                Expr::Eq(l, r) => {
+                    if let (Expr::Column(c), Expr::Literal(Literal::String(v))) =
+                        (l.as_ref(), r.as_ref())
+                    {
+                        out.push((c.clone(), v.clone()));
+                    }
+                }
+                Expr::Or(a, b) => {
+                    collect_eqs(a, out);
+                    collect_eqs(b, out);
+                }
+                _ => {}
+            }
+        }
+        let mut pairs = Vec::new();
+        collect_eqs(&pred.expr, &mut pairs);
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("status".to_string(), "ok".to_string()),
+                ("status".to_string(), "pending".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_not_in_list_desugars_to_and_of_ne() {
+        let p = parse_sql(
+            "SELECT span_id FROM spans WHERE status NOT IN ('ok', 'fail')",
+            1,
+        )
+        .unwrap();
+        let pred = p.predicate.expect("WHERE NOT IN should keep a predicate");
+        // Top-level shape: And(And(Ne, Ne), Ne) is fine; collect operands.
+        fn collect_ne(e: &Expr, out: &mut Vec<(String, String)>) {
+            match e {
+                Expr::Ne(l, r) => {
+                    if let (Expr::Column(c), Expr::Literal(Literal::String(v))) =
+                        (l.as_ref(), r.as_ref())
+                    {
+                        out.push((c.clone(), v.clone()));
+                    }
+                }
+                Expr::And(a, b) => {
+                    collect_ne(a, out);
+                    collect_ne(b, out);
+                }
+                _ => {}
+            }
+        }
+        let mut pairs = Vec::new();
+        collect_ne(&pred.expr, &mut pairs);
+        pairs.sort();
+        assert_eq!(
+            pairs,
+            vec![
+                ("status".to_string(), "fail".to_string()),
+                ("status".to_string(), "ok".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn parse_in_empty_list_is_false_constant() {
+        // `x IN ()` is conventionally false; `x NOT IN ()` is true.
+        let p_false =
+            parse_sql("SELECT * FROM spans WHERE status IN ()", 1).unwrap();
+        match &p_false.predicate.expect("predicate").expr {
+            Expr::Literal(Literal::Bool(b)) => assert!(!b, "empty IN should be false"),
+            other => panic!("expected Literal::Bool(false), got {other:?}"),
+        }
+        let p_true =
+            parse_sql("SELECT * FROM spans WHERE status NOT IN ()", 1).unwrap();
+        match &p_true.predicate.expect("predicate").expr {
+            Expr::Literal(Literal::Bool(b)) => assert!(b, "empty NOT IN should be true"),
+            other => panic!("expected Literal::Bool(true), got {other:?}"),
+        }
     }
 }
