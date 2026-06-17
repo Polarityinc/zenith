@@ -1694,7 +1694,21 @@ fn compute_aggregate(rows: &[ResultRow], agg: &AggregateFn) -> AggResult {
                 .iter()
                 .filter_map(|r| r.fields.get(c).and_then(|v| v.as_f64()))
                 .sum();
-            AggResult::Float(s)
+            // SQL semantics: SUM returns NULL when there are no non-null
+            // numeric values, not 0.0. Returning 0.0 would be silently
+            // misleading — a query for SUM of an empty filtered set would
+            // look identical to SUM of a set whose values sum to zero.
+            // Avg/Min/Max/Percentile already return Null in the empty case;
+            // bring Sum into line.
+            if rows.is_empty()
+                || rows
+                    .iter()
+                    .all(|r| r.fields.get(c).and_then(|v| v.as_f64()).is_none())
+            {
+                AggResult::Null
+            } else {
+                AggResult::Float(s)
+            }
         }
         AggregateFn::Avg(c) => {
             let vals: Vec<f64> = rows
